@@ -356,7 +356,7 @@ Future<void> startServer(dynamic message) async {
     }
   });
 
-  router.get('/dlna/<file>', (Request req, String file) async {
+  Future<Response> handleDlnaSlideRequest(Request req, String file) async {
     try {
       final safeName = file.replaceAll('..', '').split('/').last;
       Uint8List? bytes = serverSlideCache[safeName];
@@ -375,18 +375,33 @@ Future<void> startServer(dynamic message) async {
           serverSlideCache.remove(serverSlideCache.keys.first);
         }
       }
-      return Response.ok(bytes, headers: {
-        'Content-Type': _contentType(safeName),
+      final mime = _contentType(safeName);
+      final dlnaProfile = mime == 'image/png'
+          ? 'DLNA.ORG_PN=PNG_LRG;'
+          : (mime == 'image/jpeg' ? 'DLNA.ORG_PN=JPEG_LRG;' : '');
+      final headers = <String, String>{
+        'Content-Type': mime,
         'Content-Length': '${bytes.length}',
+        'Accept-Ranges': 'bytes',
+        'transferMode.dlna.org': 'Interactive',
+        'contentFeatures.dlna.org':
+            '${dlnaProfile}DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=00900000000000000000000000000000',
         'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
         'Pragma': 'no-cache',
         'Expires': '0',
         'Access-Control-Allow-Origin': '*',
-      });
+      };
+      if (req.method == 'HEAD') {
+        return Response.ok(null, headers: headers);
+      }
+      return Response.ok(bytes, headers: headers);
     } catch (e) {
       return Response.internalServerError(body: 'Error: $e');
     }
-  });
+  }
+
+  router.add('HEAD', '/dlna/<file>', handleDlnaSlideRequest);
+  router.get('/dlna/<file>', handleDlnaSlideRequest);
 
   // ── WebSocket handler ──
   final wsHandler = webSocketHandler((WebSocketChannel channel, _) {

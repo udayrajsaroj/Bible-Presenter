@@ -46,6 +46,7 @@ class DlnaService extends ChangeNotifier {
 
   bool _initialized = false;
   bool _scanning = false;
+  Timer? _scanTimer;
   StreamSubscription? _foundSub;
   StreamSubscription? _lostSub;
   StreamSubscription? _offlineSub;
@@ -53,6 +54,12 @@ class DlnaService extends ChangeNotifier {
   /// Set when the connected TV goes offline (renderer-offline event) so the
   /// UI can show the disconnect banner.
   bool rendererOffline = false;
+
+  /// Last human-readable cast failure message, or null after a successful cast.
+  String? lastCastError;
+
+  /// Optional callback invoked when a cast command fails after retry.
+  void Function(String message)? onCastError;
 
   /// Fired when the connected renderer stops answering (TV powered off,
   /// Wi-Fi drop). The remote screen listens and shows the banner.
@@ -88,6 +95,11 @@ class DlnaService extends ChangeNotifier {
     }
   }
 
+  void _reportCastError(String message) {
+    lastCastError = message;
+    onCastError?.call(message);
+  }
+
   // ── Lifecycle ──
 
   /// Boots the UPnP stack once. Safe to call repeatedly; no-ops off Android.
@@ -95,6 +107,14 @@ class DlnaService extends ChangeNotifier {
     if (!isAndroid || _initialized) return;
     try {
       await _api.initializeUpnpService();
+
+      // media_cast_dlna returns success before ServiceConnection.onServiceConnected
+      // fires, so wait briefly for the UPnP service to finish binding.
+      for (var i = 0; i < 20; i++) {
+        if (await _api.isUpnpServiceInitialized()) break;
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+
       _initialized = true;
 
       final events = MediaCastDlnaDiscoveryEvents();
@@ -113,6 +133,7 @@ class DlnaService extends ChangeNotifier {
   Future<void> scan({Duration timeout = const Duration(seconds: 10)}) async {
     if (!isAndroid || !_initialized || _scanning) return;
     _scanning = true;
+    _scanTimer?.cancel();
     devices.clear();
     notifyListeners();
     try {
@@ -122,15 +143,26 @@ class DlnaService extends ChangeNotifier {
           searchTarget: SearchTarget(target: 'upnp:rootdevice'),
         ),
       );
+      // Native discovery auto-stops after timeout; mirror that here so
+      // Re-scan works after a completed window.
+      _scanTimer = Timer(timeout, () {
+        if (_scanning) {
+          _scanning = false;
+          notifyListeners();
+        }
+      });
     } catch (e) {
+      _scanning = false;
+      _scanTimer?.cancel();
       debugPrint('[Dlna] discovery failed: $e');
+      notifyListeners();
     }
-    // Keep the flag on until stopDiscovery — onDeviceFound answers arrive
-    // asynchronously during the window; stop() flips _scanning off.
   }
 
   /// Ends the current discovery window early (e.g. sheet closed).
   Future<void> stopScan() async {
+    _scanTimer?.cancel();
+    _scanTimer = null;
     if (!_scanning) return;
     _scanning = false;
     try {
@@ -165,9 +197,29 @@ class DlnaService extends ChangeNotifier {
     // DeviceUdn is a plain Pigeon data class without ==, compare by value.
     devices.removeWhere((d) => d.udn.value == udn.value);
     if (connectedDevice?.udn.value == udn.value) {
-      _markOffline();
+      // media_cast_dlna calls clearDiscoveredDevices() on startDiscovery(),
+      // which emits onDeviceLost even while the TV is still reachable.
+      // Confirm liveness before flagging the active TV offline.
+      unawaited(_verifyConnectedOrMarkOffline(udn.value));
     }
     notifyListeners();
+  }
+
+  Future<void> _verifyConnectedOrMarkOffline(String udn) async {
+    final alive = await pingStored(udn);
+    if (connectedDevice?.udn.value != udn) return;
+    if (alive != null) {
+      connectedDevice = alive;
+      if (!devices.any((d) => d.udn.value == udn)) {
+        devices.add(alive);
+      }
+      if (rendererOffline) {
+        rendererOffline = false;
+      }
+      notifyListeners();
+      return;
+    }
+    _markOffline();
   }
 
   void _handleRendererOffline(DeviceUdn udn) {
@@ -258,23 +310,87 @@ class DlnaService extends ChangeNotifier {
 
   int _castImageGeneration = 0;
 
+  Future<bool> _sendMediaWithRetry({
+    required DlnaDevice device,
+    required String url,
+    required MediaMetadata metadata,
+    required String upnpClass,
+    required DlnaMediaType mediaType,
+    required String label,
+    required int generation,
+  }) async {
+    Future<bool> attempt(DlnaDevice target) async {
+      final sw = Stopwatch()..start();
+      _logCmd('SetAVTransportURI ($label)',
+          'Device: "${target.friendlyName}", URI: "$url", Class: "$upnpClass"');
+      await _api.setMediaUri(target.udn, Url(value: url), metadata);
+      sw.stop();
+      _logResult('SetAVTransportURI ($label)', true,
+          durationMs: sw.elapsedMilliseconds);
+
+      if (generation != _castImageGeneration) {
+        _log('$label superseded by newer cast (gen $generation)');
+        return false;
+      }
+
+      sw.reset();
+      sw.start();
+      _logCmd('Play ($label)', 'Device: "${target.friendlyName}"');
+      await _api.play(target.udn);
+      sw.stop();
+      _logResult('Play ($label)', true, durationMs: sw.elapsedMilliseconds);
+
+      if (generation != _castImageGeneration) return false;
+
+      currentMediaUri = url;
+      currentMediaType = mediaType;
+      isSessionActive = true;
+      lastCastError = null;
+      if (rendererOffline) {
+        rendererOffline = false;
+        notifyListeners();
+      }
+      return true;
+    }
+
+    try {
+      return await attempt(device);
+    } catch (e) {
+      _logResult('$label attempt 1', false, error: e);
+      final revived = await pingStored(device.udn.value);
+      if (generation != _castImageGeneration) return false;
+      if (revived != null) {
+        connectedDevice = revived;
+        try {
+          return await attempt(revived);
+        } catch (e2) {
+          _logResult('$label retry', false, error: e2);
+          _markOffline();
+          _reportCastError('TV cast failed on ${revived.friendlyName}: $e2');
+          return false;
+        }
+      }
+      _markOffline();
+      _reportCastError('TV unreachable — check Wi-Fi or Reconnect');
+      return false;
+    }
+  }
+
   /// Sends a presentation slide to the TV.
   ///
-  /// Reuses existing connection & session:
-  /// When a slide session is already established on the TV with the same media
-  /// resource URI, this avoids repeatedly sending SetAVTransportURI and Play.
-  /// Repeated SetAVTransportURI calls cause Google TV / Toshiba TV to reset its
-  /// media session and display "A device is connected to your TV" on every slide
-  /// change.
+  /// When [url] changes per slide (default via OutputRouter with `stable: false`),
+  /// issues SetAVTransportURI + Play so every DLNA renderer fetches and displays
+  /// the new slide reliably.
   ///
-  /// For in-session slide changes, the HTTP server updates the slide bytes at the
-  /// existing URI in memory, and this method updates content using the existing connection.
+  /// When a caller explicitly reuses the exact same [url] without
+  /// [forceNewSession], avoids repeating SetAVTransportURI and issues a
+  /// lightweight Play refresh instead.
   Future<bool> castSlide(
     String url, {
     String title = 'BiblePresenter',
     bool forceNewSession = false,
   }) async {
-    var device = connectedDevice;
+    final device = connectedDevice;
     if (device == null) {
       _log('castSlide skipped: No TV connected');
       return false;
@@ -289,133 +405,62 @@ class DlnaService extends ChangeNotifier {
     _log('[SESSION] Device: "${device.friendlyName}" | Active: $isSessionActive | Media: $currentMediaType | URI: $url | SameResource: $isSameResource');
 
     if (!isSameResource || forceNewSession) {
-      // ── Establish New Media Session ──
-      // Genuinely requires SetAVTransportURI + Play because the media resource or
-      // media type has changed (e.g. initial slide, or coming from video).
-      _log('Establishing NEW slide session with URI: $url (previous URI: $currentMediaUri)');
-
-      final sw = Stopwatch()..start();
-      try {
-        _logCmd('SetAVTransportURI',
-            'Device: "${device.friendlyName}", URI: "$url", Title: "$title", Class: "object.item.imageItem.photo"');
-        await _api.setMediaUri(
-          device.udn,
-          Url(value: url),
-          ImageMetadata(title: title, upnpClass: 'object.item.imageItem.photo'),
-        );
-        sw.stop();
-        _logResult('SetAVTransportURI', true,
-            durationMs: sw.elapsedMilliseconds);
-
-        if (generation != _castImageGeneration) {
-          _log('Session establishment superseded by generation $generation');
-          return false;
-        }
-
-        sw.reset();
-        sw.start();
-        _logCmd('Play', 'Device: "${device.friendlyName}"');
-        await _api.play(device.udn);
-        sw.stop();
-        _logResult('Play', true, durationMs: sw.elapsedMilliseconds);
-
-        if (generation != _castImageGeneration) {
-          return false;
-        }
-
-        currentMediaUri = url;
-        currentMediaType = DlnaMediaType.slide;
-        isSessionActive = true;
-        if (rendererOffline) {
-          rendererOffline = false;
-          notifyListeners();
-        }
-        return true;
-      } catch (e) {
-        sw.stop();
-        _logResult('SetAVTransportURI / Play', false,
-            durationMs: sw.elapsedMilliseconds, error: e);
-        _log('Failed to establish slide session: $e');
-        return false;
-      }
-    } else {
-      // ── In-Session Slide Change: Reuse Existing Connection ──
-      // The slide image at $url has already been updated in the server's RAM cache and on disk.
-      // Do NOT send SetAVTransportURI again — that is what triggers the Toshiba Google TV
-      // "A device is connected to your TV" notification on every slide change!
-      _log('In-session slide change. Reusing existing connection ($url). Skipping SetAVTransportURI.');
-
-      // Issue a lightweight Play to prompt the renderer to reload the current URI,
-      // but gracefully handle renderers that return "Transition not available" (already playing).
-      final sw = Stopwatch()..start();
-      try {
-        _logCmd('Play (in-session refresh)', 'Device: "${device.friendlyName}"');
-        await _api.play(device.udn);
-        sw.stop();
-        _logResult('Play (in-session refresh)', true,
-            durationMs: sw.elapsedMilliseconds);
-      } catch (e) {
-        sw.stop();
-        // UPnP 701 (Transition not available) or 501 is common when already in PLAYING state.
-        _log('Play (in-session refresh) non-fatal response: $e (renderer may already be playing)');
-      }
-
-      if (rendererOffline) {
-        rendererOffline = false;
-        notifyListeners();
-      }
-      return true;
+      const upnpClass = 'object.item.imageItem.photo';
+      _log('Sending slide URI: $url (previous URI: $currentMediaUri)');
+      return _sendMediaWithRetry(
+        device: device,
+        url: url,
+        metadata: ImageMetadata(title: title, upnpClass: upnpClass),
+        upnpClass: upnpClass,
+        mediaType: DlnaMediaType.slide,
+        label: 'Slide',
+        generation: generation,
+      );
     }
+
+    // In-session same-URI refresh (for callers that opt into stable: true).
+    _log('In-session slide change. Reusing existing connection ($url). Skipping SetAVTransportURI.');
+    final sw = Stopwatch()..start();
+    try {
+      _logCmd('Play (in-session refresh)', 'Device: "${device.friendlyName}"');
+      await _api.play(device.udn);
+      sw.stop();
+      _logResult('Play (in-session refresh)', true,
+          durationMs: sw.elapsedMilliseconds);
+    } catch (e) {
+      sw.stop();
+      // UPnP 701 (Transition not available) or 501 is common when already in PLAYING state.
+      _log('Play (in-session refresh) non-fatal response: $e (renderer may already be playing)');
+    }
+
+    lastCastError = null;
+    if (rendererOffline) {
+      rendererOffline = false;
+      notifyListeners();
+    }
+    return true;
   }
 
   /// Sends a standalone image to the TV: SetAVTransportURI with photo item
   /// metadata (object.item.imageItem.photo) followed by Play.
   Future<bool> castImage(String url, {String title = 'BiblePresenter'}) async {
-    var device = connectedDevice;
+    final device = connectedDevice;
     if (device == null) {
       _log('castImage skipped: No TV connected');
       return false;
     }
 
+    const upnpClass = 'object.item.imageItem.photo';
     final int generation = ++_castImageGeneration;
-    final sw = Stopwatch()..start();
-    try {
-      _logCmd('SetAVTransportURI (Image)',
-          'Device: "${device.friendlyName}", URI: "$url", Title: "$title"');
-      await _api.setMediaUri(
-        device.udn,
-        Url(value: url),
-        ImageMetadata(title: title, upnpClass: 'object.item.imageItem.photo'),
-      );
-      sw.stop();
-      _logResult('SetAVTransportURI (Image)', true,
-          durationMs: sw.elapsedMilliseconds);
-
-      if (generation != _castImageGeneration) return false;
-
-      sw.reset();
-      sw.start();
-      _logCmd('Play (Image)', 'Device: "${device.friendlyName}"');
-      await _api.play(device.udn);
-      sw.stop();
-      _logResult('Play (Image)', true, durationMs: sw.elapsedMilliseconds);
-
-      if (generation != _castImageGeneration) return false;
-
-      currentMediaUri = url;
-      currentMediaType = DlnaMediaType.image;
-      isSessionActive = true;
-      if (rendererOffline) {
-        rendererOffline = false;
-        notifyListeners();
-      }
-      return true;
-    } catch (e) {
-      sw.stop();
-      _logResult('castImage', false,
-          durationMs: sw.elapsedMilliseconds, error: e);
-      return false;
-    }
+    return _sendMediaWithRetry(
+      device: device,
+      url: url,
+      metadata: ImageMetadata(title: title, upnpClass: upnpClass),
+      upnpClass: upnpClass,
+      mediaType: DlnaMediaType.image,
+      label: 'Image',
+      generation: generation,
+    );
   }
 
   /// Sends a local video file; the TV's native player takes over playback,
@@ -424,46 +469,23 @@ class DlnaService extends ChangeNotifier {
   /// and Smart TVs) route playback to their video rendering pipeline instead
   /// of falling back to audio-only.
   Future<bool> castVideo(String url, {String title = 'Video'}) async {
-    var device = connectedDevice;
+    final device = connectedDevice;
     if (device == null) {
       _log('castVideo skipped: No TV connected');
       return false;
     }
 
-    final sw = Stopwatch()..start();
-    try {
-      _logCmd('SetAVTransportURI (Video)',
-          'Device: "${device.friendlyName}", URI: "$url", Title: "$title", Class: "object.item.videoItem.movie"');
-      await _api.setMediaUri(
-        device.udn,
-        Url(value: url),
-        VideoMetadata(title: title, upnpClass: 'object.item.videoItem.movie'),
-      );
-      sw.stop();
-      _logResult('SetAVTransportURI (Video)', true,
-          durationMs: sw.elapsedMilliseconds);
-
-      sw.reset();
-      sw.start();
-      _logCmd('Play (Video)', 'Device: "${device.friendlyName}"');
-      await _api.play(device.udn);
-      sw.stop();
-      _logResult('Play (Video)', true, durationMs: sw.elapsedMilliseconds);
-
-      currentMediaUri = url;
-      currentMediaType = DlnaMediaType.video;
-      isSessionActive = true;
-      if (rendererOffline) {
-        rendererOffline = false;
-        notifyListeners();
-      }
-      return true;
-    } catch (e) {
-      sw.stop();
-      _logResult('castVideo', false,
-          durationMs: sw.elapsedMilliseconds, error: e);
-      return false;
-    }
+    const upnpClass = 'object.item.videoItem.movie';
+    final int generation = ++_castImageGeneration;
+    return _sendMediaWithRetry(
+      device: device,
+      url: url,
+      metadata: VideoMetadata(title: title, upnpClass: upnpClass),
+      upnpClass: upnpClass,
+      mediaType: DlnaMediaType.video,
+      label: 'Video',
+      generation: generation,
+    );
   }
 
   /// Sends a YouTube link formatted for Kodi's official YouTube add-on
@@ -548,6 +570,7 @@ class DlnaService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _scanTimer?.cancel();
     _foundSub?.cancel();
     _lostSub?.cancel();
     _offlineSub?.cancel();

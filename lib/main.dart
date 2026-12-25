@@ -273,6 +273,28 @@ class _ControllerPageState extends State<ControllerPage>
             lower.startsWith('dummy');
       }
 
+      bool isVirtualTunnel(String name) {
+        final lower = name.toLowerCase();
+        return lower.startsWith('tun') ||
+            lower.startsWith('tap') ||
+            lower.startsWith('ppp') ||
+            lower.startsWith('wg') ||
+            lower.startsWith('tailscale') ||
+            lower.startsWith('docker') ||
+            lower.startsWith('veth') ||
+            lower.startsWith('virbr');
+      }
+
+      bool isWifiOrLan(String name) {
+        final lower = name.toLowerCase();
+        return lower.startsWith('wlan') ||
+            lower.startsWith('ap') ||
+            lower.startsWith('swlan') ||
+            lower.startsWith('softap') ||
+            lower.startsWith('en') ||
+            lower.startsWith('eth');
+      }
+
       bool isPrivateLan(String ip) {
         if (ip.startsWith('100.')) return false; // Reject CGNAT
         if (ip.startsWith('127.')) return false; // Reject loopback
@@ -287,9 +309,9 @@ class _ControllerPageState extends State<ControllerPage>
         return false;
       }
 
-      // Priority 1: Non-cellular private LAN (Wi-Fi, hotspot WLAN, Ethernet)
+      // Priority 1: Wi-Fi, hotspot, or Ethernet private LAN
       for (final iface in interfaces) {
-        if (!isCellular(iface.name)) {
+        if (isWifiOrLan(iface.name)) {
           for (final addr in iface.addresses) {
             if (isPrivateLan(addr.address)) {
               return addr.address;
@@ -298,7 +320,18 @@ class _ControllerPageState extends State<ControllerPage>
         }
       }
 
-      // Priority 2: Any private LAN interface
+      // Priority 2: Other non-cellular, non-VPN private LAN
+      for (final iface in interfaces) {
+        if (!isCellular(iface.name) && !isVirtualTunnel(iface.name)) {
+          for (final addr in iface.addresses) {
+            if (isPrivateLan(addr.address)) {
+              return addr.address;
+            }
+          }
+        }
+      }
+
+      // Priority 3: Any private LAN interface
       for (final iface in interfaces) {
         for (final addr in iface.addresses) {
           if (isPrivateLan(addr.address)) {
@@ -376,6 +409,16 @@ class _ControllerPageState extends State<ControllerPage>
         '${appDir.path}/biblepresenter_uploads';
     SlideRenderer.deviceIp = _deviceIp;
     SlideRenderer.serverPort = serverPort;
+    OutputRouter.instance.resolveDeviceIp = () async {
+      final ip = await findBestLanIp();
+      if (mounted && ip != _deviceIp && ip != '127.0.0.1') {
+        setState(() => _deviceIp = ip);
+      }
+      return ip;
+    };
+    _dlna.onCastError = (msg) {
+      if (mounted) _showSnack(msg, error: true);
+    };
     await _dlna.start();
     await _checkReconnectBanner();
 
@@ -1694,8 +1737,39 @@ class _ControllerPageState extends State<ControllerPage>
       return;
     }
     try {
+      // Refresh LAN IP if Wi-Fi connected or changed after boot.
+      final ip = await findBestLanIp();
+      if (ip.isNotEmpty && ip != '127.0.0.1') {
+        SlideRenderer.deviceIp = ip;
+        if (mounted && ip != _deviceIp) {
+          setState(() => _deviceIp = ip);
+        }
+      }
+
+      if (_tvState['type'] == 'video') {
+        final content =
+            Map<String, dynamic>.from(_tvState['content'] as Map? ?? {});
+        final rawUrl = content['url'] as String? ?? '';
+        if (rawUrl.isNotEmpty) {
+          final targetIp =
+              (SlideRenderer.deviceIp.isEmpty || SlideRenderer.deviceIp == '...')
+                  ? '127.0.0.1'
+                  : SlideRenderer.deviceIp;
+          final fullUrl = rawUrl.startsWith('http')
+              ? rawUrl
+              : 'http://$targetIp:${SlideRenderer.serverPort}$rawUrl';
+          final ok = await _dlna.castVideo(
+            fullUrl,
+            title: content['title'] as String? ?? 'Video',
+          );
+          _showSnack(ok ? 'Casting video to ${_dlna.connectedName}' : 'TV cast failed',
+              error: !ok);
+          return;
+        }
+      }
+
       final url = await SlideRenderer.captureAndPublish(_tvState,
-          context: context, stable: true);
+          context: context, stable: false);
       if (url == null) {
         _showSnack('Could not render the slide', error: true);
         return;
@@ -1712,7 +1786,8 @@ class _ControllerPageState extends State<ControllerPage>
   void _connectWS() {
     _reconnectTimer?.cancel();
     try {
-      _channel = WebSocketChannel.connect(Uri.parse('ws://127.0.0.1:3000/ws'));
+      _channel = WebSocketChannel.connect(
+          Uri.parse('ws://127.0.0.1:${SlideRenderer.serverPort}/ws'));
       _channel!.stream.listen(
         (msg) {
           try {
@@ -3338,6 +3413,8 @@ class _ControllerPageState extends State<ControllerPage>
       c.dispose();
     }
     _dlna.removeListener(_onDlnaChanged);
+    _dlna.onCastError = null;
+    OutputRouter.instance.resolveDeviceIp = null;
     _castService.removeListener(_onCastChanged);
     // Mark cast service as disposed FIRST so any pending native callbacks
     // (e.g. onDisconnected arriving on app close) become no-ops. Then

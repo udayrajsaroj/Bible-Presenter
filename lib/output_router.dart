@@ -53,6 +53,30 @@ class OutputRouter {
   /// Number of pre-rendered slides currently cached.
   int get cacheCount => _cache.length;
 
+  /// Optional hook wired by the controller to refresh the LAN IP before
+  /// building DLNA media URLs (handles Wi-Fi connecting/changing after boot).
+  Future<String> Function()? resolveDeviceIp;
+  DateTime? _lastIpRefresh;
+
+  Future<void> _ensureLanIp() async {
+    final current = SlideRenderer.deviceIp;
+    final needsImmediate =
+        current.isEmpty || current == '...' || current == '127.0.0.1';
+    final now = DateTime.now();
+    final stale = _lastIpRefresh == null ||
+        now.difference(_lastIpRefresh!) > const Duration(seconds: 10);
+    if (!needsImmediate && !stale) return;
+    final resolver = resolveDeviceIp;
+    if (resolver == null) return;
+    try {
+      final ip = await resolver();
+      _lastIpRefresh = now;
+      if (ip.isNotEmpty && ip != '...' && ip != '127.0.0.1') {
+        SlideRenderer.deviceIp = ip;
+      }
+    } catch (_) {}
+  }
+
   /// Called from the controller's _emit() for every cast action. Media
   /// events that never travel over DLNA (YouTube) and TV→phone reports are
   /// ignored here.
@@ -112,6 +136,8 @@ class OutputRouter {
       case 'cast-video':
         // DLNA video is the TV's home turf: native player, hardware decode,
         // and the TV remote can pause/seek (plan 6.4).
+        await _ensureLanIp();
+        if (gen != _pushGen) return;
         final url = _absoluteUrl(data['url'] as String? ?? '');
         if (url.isNotEmpty) {
           await dlna.castVideo(url, title: data['title'] as String? ?? 'Video');
@@ -239,7 +265,9 @@ class OutputRouter {
     // A newer cast superseded this one — drop the push (the cache entry
     // above stays useful; only the TV push must not be stale).
     if (gen != _pushGen) return;
-    final url = await SlideRenderer.publish(png, stable: true);
+    await _ensureLanIp();
+    if (gen != _pushGen) return;
+    final url = await SlideRenderer.publish(png, stable: false);
     if (url == null) return;
     if (gen != _pushGen) return;
     await DlnaService.instance.castSlide(url);
@@ -266,7 +294,9 @@ class OutputRouter {
       }
       if (png == null) return;
       if (gen != _pushGen) return;
-      final url = await SlideRenderer.publish(png, stable: true);
+      await _ensureLanIp();
+      if (gen != _pushGen) return;
+      final url = await SlideRenderer.publish(png, stable: false);
       if (url == null) return;
       if (gen != _pushGen) return;
       await DlnaService.instance.castSlide(url, title: 'Blackout');
@@ -313,7 +343,9 @@ class OutputRouter {
     }
     if (png == null) return;
     if (gen != _pushGen) return;
-    final url = await SlideRenderer.publish(png, stable: true);
+    await _ensureLanIp();
+    if (gen != _pushGen) return;
+    final url = await SlideRenderer.publish(png, stable: false);
     if (url == null) return;
     if (gen != _pushGen) return;
     await DlnaService.instance.castSlide(url, title: 'Page $page');
